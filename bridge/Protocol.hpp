@@ -2,13 +2,19 @@
 
 // truSDX CAT protocol pieces that don't touch hardware.
 //
-// The radio speaks Kenwood TS-480 CAT at 115200 8N1 plus an audio extension
+// The radio speaks Kenwood TS-480 CAT at 115200 baud plus an audio extension
 // (https://dl2man.de/5-trusdx-details/):
 //   UA0; / UA1; / UA2;  audio streaming off / on with speaker / on, speaker muted
 //   US<u8 samples>;     receive audio, 8-bit unsigned, ~7.8 kHz
-//   TX0; <samples>      transmit, host streams 8-bit audio at 11520 Hz
+//   TX0; <samples>      transmit, host streams 8-bit audio, one sample per byte
 //   ;RX;                end the stream and return to receive
 // A ';' inside the audio would end the stream, so samples never use 0x3B.
+//
+// On 2.00x the radio plays each transmit sample when its byte arrives, up to
+// 11520 Hz; 11520 B/s is 100% of 115200 8N1 and long TX drops bytes (including
+// RX;). Two stop bits leave 11 bits per byte, spacing samples at 10472.7 Hz
+// with ~9% idle time; resampling to that rate keeps pitch unchanged.
+// nG consumes 4807.69 B/s and is not covered by this firmware-2.00x fix.
 
 #include <cmath>
 #include <cstddef>
@@ -17,7 +23,9 @@
 
 namespace trusdx {
 
-constexpr double kRadioTxRate = 11520.0; // exactly 115200 baud / 10 bits per byte
+constexpr double kRadioBaud = 115200.0;
+constexpr int kRadioBitsPerByte = 11; // 8 data + 2 stop bits (CSTOPB on the radio port)
+constexpr double kRadioTxRate = kRadioBaud / kRadioBitsPerByte; // 10472.7 Hz
 constexpr double kRadioRxRateNominal = 7812.5;
 
 inline float U8ToFloat(uint8_t v)

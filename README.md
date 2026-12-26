@@ -7,6 +7,8 @@ The radio's [CAT audio extension](https://dl2man.de/5-trusdx-details/)
 streams audio inside its USB serial link. The
 [vendor manual](https://dl2man.de/4-trusdx-manual/) specifies firmware **2.00u or
 newer** for USB audio streaming; this bridge's hardware tests used **2.00x**.
+The sustained-TX framing/rate change targets 2.00x; nG firmware uses a different
+TX rate (4808 B/s) and is not supported yet.
 This project turns that stream into a normal macOS audio device called **truSDX**,
 and puts CAT control on a virtual serial port so your app can use both at once.
 
@@ -121,8 +123,9 @@ text, and the bridge exits with status 2.
 Autodetection selects the first `/dev/cu.wchusbserial*` match, falling back to
 the first `/dev/cu.usbserial*` match. It does not probe devices to identify the
 radio. Use `--port PATH` for another device name or to select a specific radio.
-The physical port uses 115200 baud, 8N1, no hardware flow control, DTR high and
-RTS low. The CAT pseudo-terminal does not expose those hardware control lines.
+The physical port uses 115200 baud, 8N2, no hardware flow control, DTR high and
+RTS low. Two stop bits leave ~9% headroom on the byte stream (10,472.7 B/s).
+The CAT pseudo-terminal does not expose those hardware control lines.
 
 The menu-bar **Verbose Logging** checkbox enables the same diagnostics immediately,
 without restarting the bridge, and remembers the setting for future launches.
@@ -166,8 +169,8 @@ On receive, the radio sends `US` followed by unsigned 8-bit samples at a nominal
 48 kHz, adjusting the conversion rate to follow the radio clock while targeting
 about 80 ms of buffered audio.
 
-On transmit, the bridge captures 48 kHz float audio and resamples to 11520 Hz,
-sending unsigned 8-bit samples in 512-byte blocks. Its encoding and block
+On transmit (2.00x), the bridge captures 48 kHz float audio and resamples to
+10,472.7 Hz, sending unsigned 8-bit samples in 512-byte blocks. Its encoding and block
 handling follow the
 [vendor reference bridge](https://dl2man.de/wp-content/uploads/2022/01/wp.php/trusdx-audio.zip):
 reset the capture buffer and resampler on TX, discard the first resampled block,
@@ -211,12 +214,12 @@ previous one.
 ### TX-to-RX handoff and recovery
 
 To unkey an active transmission, the bridge stops accepting capture samples,
-waits 60 ms for the last audio block, writes `;` separately, waits 10 ms, then
+waits 200 ms for the last audio block, writes `;` separately, waits 10 ms, then
 writes the client's RX command (or `RX;` for a timeout/shutdown). A 512-byte
-block takes about 44.4 ms at 115200 baud with 8N1 framing. This avoids discarding
+block takes about 48.9 ms at 115200 baud with 8N2 framing. This avoids discarding
 queued output or waiting in the driver's potentially multi-second `tcdrain`.
-The 60/10 ms waits are requested delays; OS scheduling and I/O can make the
-handoff take longer than 70 ms.
+The 200/10 ms waits are requested delays; OS scheduling and I/O can make the
+handoff take longer than 210 ms.
 
 During a running session, an actual TX-to-RX transition, including a transmit
 timeout, immediately schedules this serial-audio reset:
@@ -269,7 +272,9 @@ The October 5, 2026 hardware tests used a truSDX with **user-reported firmware
 USB serial at 115200 8N1, and the native 48 kHz Core Audio driver on macOS.
 Final runs enabled the radio speaker (`UA1`). The antenna/load and power
 arrangement was confirmed by the operator; supply voltage and RF output power
-were not measured.
+were not measured. The separate December 25, 2026 sustained-TX tests used 8N2
+framing and the 10,472.7 Hz TX rate; a full WSPR-length transmission delivered
+113.1 s of audio.
 
 Controlled FT8 transmissions used 14.074 MHz USB and `CQ HF2J KO02`, with
 1005 Hz audio resampled to 48 kHz at a peak amplitude of 0.30. During each final

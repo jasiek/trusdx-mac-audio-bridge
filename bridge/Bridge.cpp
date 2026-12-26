@@ -17,7 +17,8 @@ namespace {
 
 using namespace std::chrono_literals;
 
-constexpr size_t kTxBlock = 512; // reference bridge default block_size at 11520 Hz
+// 512 bytes = 48.9 ms at 10472.7 B/s (115200 baud, 2 stop bits, see Protocol.hpp).
+constexpr size_t kTxBlock = 512; // reference bridge default block_size at the radio rate
 
 int64_t NowMs()
 {
@@ -295,13 +296,14 @@ std::string Bridge::CachedReply(const std::string& name)
 bool Bridge::SendCatCommand(const std::string& cmd, bool transmitting)
 {
     if (transmitting && ClassifyClientCommand(cmd) == ClientAction::PttOff) {
-        // A final 512-byte audio block takes 44.4 ms at 115200 8N1.
-        // Stop capture and allow it to finish, then separate the stream
-        // terminator from RX so firmware can leave its audio-input state.
+        // A final 512-byte audio block takes 48.9 ms at 10472.7 B/s.
+        // Stop capture and leave 200 ms of quiet (measured on firmware 2.00x:
+        // RX; sent 10 ms after the audio is often ignored), then separate the
+        // stream terminator from RX so firmware can leave its audio-input state.
         // tcflush followed by a combined ;RX; was unreliable on 2.00x;
         // tcdrain instead blocked the CH340/macOS path for ~3.3 seconds.
         txWanted_ = false;
-        std::this_thread::sleep_for(60ms);
+        std::this_thread::sleep_for(200ms);
         if (!SendToRadio(";")) {
             return false;
         }

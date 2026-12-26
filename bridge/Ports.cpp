@@ -37,7 +37,10 @@ int OpenSerial(const std::string& path, std::string* error)
     }
     cfmakeraw(&t);
     t.c_cflag &= ~(CSIZE | PARENB | CSTOPB | CRTSCTS);
-    t.c_cflag |= CS8 | CLOCAL | CREAD;
+    // 2 stop bits pace TX audio at 115200/11 = 10472.7 B/s. With 8N1, 11520 B/s
+    // is exactly 100% of the line and sustained TX overruns the radio's input
+    // (dropped samples and RX;). The 2.00x 8N1 receiver ignores the extra idle bit.
+    t.c_cflag |= CS8 | CLOCAL | CREAD | CSTOPB;
     t.c_cc[VMIN] = 1;
     t.c_cc[VTIME] = 0;
     cfsetspeed(&t, B115200);

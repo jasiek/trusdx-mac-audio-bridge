@@ -133,3 +133,11 @@ add_executable(trusdx_session_tests
 target_link_libraries(trusdx_session_tests PRIVATE bridge_core)
 add_test(NAME trusdx_session_tests COMMAND trusdx_session_tests)
 set_tests_properties(trusdx_session_tests PROPERTIES TIMEOUT 40)
+
+# Accelerated 120 s fake-PTY TX soak: catches sustained TX drops and a late
+# post-TX radio recovery. Set TRUSDX_LONG_TX_SECONDS=120 for the real-time run.
+add_executable(trusdx_long_tx_tests
+  tests/test_long_tx.cpp bridge/Bridge.cpp bridge/Ports.cpp)
+target_link_libraries(trusdx_long_tx_tests PRIVATE bridge_core)
+add_test(NAME trusdx_long_tx_tests COMMAND trusdx_long_tx_tests)
+set_tests_properties(trusdx_long_tx_tests PROPERTIES TIMEOUT 200)

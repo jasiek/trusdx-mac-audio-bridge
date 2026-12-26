@@ -140,6 +140,15 @@ static void TestResamplerTx()
     const auto stop = RunResampler(in, outRate, 8000, 480000);
     Measure(stop, outRate, &f, &rms);
     CHECK(rms < 0.5 / std::sqrt(2) * 0.01); // > 40 dB down
+
+    // 2-stop-bit link rate: still exactly 1500 Hz and full 10 s of audio.
+    const double linkRate = kRadioTxRate;
+    CHECK(std::fabs(linkRate - 115200.0 / 11.0) < 1e-9);
+    const auto link = RunResampler(in, linkRate, 1500, 480000);
+    CHECK(std::fabs(double(link.size()) - linkRate * 10.0) < 200);
+    Measure(link, linkRate, &f, &rms);
+    CHECK(std::fabs(f - 1500) < 1);
+    CHECK(std::fabs(rms - 0.5 / std::sqrt(2)) < 0.01);
 }
 
 static void TestTimelineRing()
