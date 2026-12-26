@@ -19,6 +19,12 @@ using namespace std::chrono_literals;
 
 constexpr size_t kTxBlock = 512; // reference bridge default block_size at 11520 Hz
 
+// Radio backlog after a long TX is ~0.8 s; allow it before retrying.
+constexpr int64_t kFirstRecoveryWaitMs = 800;
+constexpr int64_t kRetryRecoveryWaitMs = 1000;
+// Keep hiding late UA replies this long after RX audio resumes.
+constexpr int64_t kUaReplyGraceMs = 1000;
+
 int64_t NowMs()
 {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -220,6 +226,14 @@ bool Bridge::OpenRadio()
     lastAudioMs_ = 0;
     initDoneMs_ = 0;
     recoveringAudio_ = false;
+    awaitRxResume_ = false;
+    recoveryAudioSinceMs_ = 0;
+    recoveryStartedMs_ = 0;
+    uaSuppressUntilMs_ = 0;
+    lastClientUaMs_ = 0;
+    lastClientForwardMs_ = 0;
+    lastTxEndMs_ = 0;
+    recoveryFailedAtMs_ = 0;
     audioModeChanged_ = false; // InitRadio sends the current mode
     parser_.Reset();
     {
@@ -342,8 +356,23 @@ void Bridge::ReaderLoop()
         parser_.Feed(
             buf, size_t(n),
             [this](const uint8_t* samples, size_t count) {
-                lastAudioMs_.store(NowMs(), std::memory_order_relaxed);
+                const int64_t now = NowMs();
+                lastAudioMs_.store(now, std::memory_order_relaxed);
                 audioRejected_.store(false, std::memory_order_relaxed);
+                const int64_t resetSince = recoveryAudioSinceMs_.load(std::memory_order_relaxed);
+                if (resetSince > 0 && now >= resetSince
+                    && awaitRxResume_.exchange(false, std::memory_order_relaxed)) {
+                    // First RX audio after a reset: start the UA-reply grace period.
+                    uaSuppressUntilMs_.store(now + kUaReplyGraceMs, std::memory_order_relaxed);
+                    if (recoveryFailedAtMs_.load(std::memory_order_relaxed) > 0) {
+                        const int64_t txEnd = lastTxEndMs_.load(std::memory_order_relaxed);
+                        const int64_t from = txEnd > 0 ? txEnd : recoveryFailedAtMs_.load();
+                        Log("radio: receive audio resumed %.1f s after %s",
+                            (now - from) / 1000.0, txEnd > 0 ? "TX" : "reset failure");
+                        recoveryFailedAtMs_.store(0, std::memory_order_relaxed);
+                        if (txEnd > 0) lastTxEndMs_.store(0, std::memory_order_relaxed);
+                    }
+                }
                 if (!txActive_) {
                     rxRaw_.Push(samples, count);
                 }
@@ -365,11 +394,30 @@ void Bridge::HandleRadioFrame(const std::string& frame)
     if (verbose_) {
         Log("radio CAT <- radio %s", frame.c_str());
     }
-    if (frame == "?;" && NowMs() - lastUaSentMs_ < 500) {
+    const int64_t now = NowMs();
+    const bool uaReject = frame == "?;" && now - lastUaSentMs_ < 500;
+    if (uaReject) {
         audioRejected_ = true;
     }
-    if (!forwardToClient_ || (recoveringAudio_ && (name == "UA" || frame == "?;"))) {
+    if (!forwardToClient_) {
         return;
+    }
+    if (name == "UA" || frame == "?;") {
+        const int64_t clientUaAt = lastClientUaMs_.load(std::memory_order_relaxed);
+        const int64_t clientCmdAt = lastClientForwardMs_.load(std::memory_order_relaxed);
+        const int64_t recoveryAt = recoveryStartedMs_.load(std::memory_order_relaxed);
+        const bool clientUa = clientUaAt > recoveryAt && now - clientUaAt < 2000;
+        const bool clientCmd = clientCmdAt > recoveryAt && now - clientCmdAt < 2000;
+        const bool internalReply = recoveringAudio_.load(std::memory_order_relaxed)
+            || awaitRxResume_.load(std::memory_order_relaxed)
+            || now < uaSuppressUntilMs_.load(std::memory_order_relaxed)
+            || uaReject;
+        // Hide late internal UA/? replies through RX resume + grace; a UA frame
+        // is only forwarded in answer to a client UA query.
+        const bool hide = name == "UA" ? !clientUa : (internalReply && !clientUa && !clientCmd);
+        if (hide) {
+            return;
+        }
     }
     pty_.Write(frame);
 }
@@ -455,12 +503,17 @@ void Bridge::WriterLoop()
     enum class Recovery { None, DisableAudio, EnableAudio, ReassertRx, WaitAudio };
     Recovery recovery = Recovery::None;
     int64_t recoveryDeadlineMs = 0;
-    int64_t recoveryAudioSinceMs = 0;
     // Only an end-of-TX reset gets one immediate retry; the watchdog stays rate-limited.
     bool retryPending = false;
-    auto beginRecovery = [&](bool alreadyUnkeyed) {
+    bool recoveryRetry = false;
+    auto beginRecovery = [&](bool alreadyUnkeyed, bool isRetry = false) {
         retryPending = false;
+        recoveryRetry = isRetry;
         recoveringAudio_ = true;
+        awaitRxResume_ = true;
+        recoveryAudioSinceMs_.store(0, std::memory_order_relaxed);
+        recoveryStartedMs_.store(NowMs(), std::memory_order_relaxed);
+        recoveryFailedAtMs_.store(0, std::memory_order_relaxed);
         audioModeChanged_ = false; // every reset re-sends the current mode
         lastRecoveryMs = NowMs();
         if (!alreadyUnkeyed) SendToRadio("RX;");
@@ -468,7 +521,9 @@ void Bridge::WriterLoop()
         recoveryDeadlineMs = NowMs() + 50;
     };
     auto canHandleDuringRecovery = [](const std::string& cmd) {
-        return cmd == "FA;" || cmd == "MD;" || cmd == "IF;" || cmd == "RX;";
+        // Status setters (e.g. Fake It's restore FA) are handled here too.
+        return cmd == "FA;" || cmd == "MD;" || cmd == "IF;" || cmd == "RX;"
+            || IsStatusSetter(cmd);
     };
     auto replyFromCache = [&](const std::string& cmd) {
         std::string reply;
@@ -486,8 +541,24 @@ void Bridge::WriterLoop()
     auto sendCommand = [&](const std::string& cmd) {
         const auto action = ClassifyClientCommand(cmd);
         if (recovery != Recovery::None) {
-            // RX is already satisfied; do not let redundant unkeys delay polls.
-            if (cmd != "RX;") replyFromCache(cmd);
+            if (cmd == "RX;") {
+                // RX is already satisfied; do not let redundant unkeys delay polls.
+                return;
+            }
+            if (IsStatusSetter(cmd)) {
+                // Fake It's restore setter: cache and forward now, not after reset.
+                {
+                    std::lock_guard<std::mutex> lock(cacheMu_);
+                    cache_[CommandName(cmd)] = cmd;
+                }
+                lastClientForwardMs_ = NowMs();
+                if (verbose_) {
+                    Log("radio CAT -> radio %s (during recovery)", cmd.c_str());
+                }
+                SendToRadio(cmd);
+                return;
+            }
+            replyFromCache(cmd);
             return;
         }
         if (tx && action != ClientAction::PttOff) {
@@ -498,6 +569,12 @@ void Bridge::WriterLoop()
         const bool endingTx = tx && action == ClientAction::PttOff;
         // Hide any internal unkey error before its write can reach the reader.
         if (endingTx) recoveringAudio_ = true;
+        if (action == ClientAction::Forward) {
+            lastClientForwardMs_ = NowMs();
+            if (cmd.compare(0, 2, "UA") == 0) {
+                lastClientUaMs_ = NowMs();
+            }
+        }
         if (verbose_) {
             Log("radio CAT -> radio %s", cmd.c_str());
         }
@@ -511,6 +588,7 @@ void Bridge::WriterLoop()
             txResampler.Reset();
             discardFirstBlock = true;
             audio_.TxPeak();
+            lastTxEndMs_ = 0;
             txAudio = 0;
             txStart = Clock::now();
             tx = true;
@@ -519,7 +597,8 @@ void Bridge::WriterLoop()
             Log("ptt: TX");
             break;
         case ClientAction::PttOff: {
-            const double keyed = tx
+            const bool wasTx = tx;
+            const double keyed = wasTx
                 ? std::chrono::duration<double>(Clock::now() - txStart).count() : 0.0;
             tx = false;
             txWanted_ = false;
@@ -527,9 +606,14 @@ void Bridge::WriterLoop()
             txIn_.Clear();
             txResampler.Reset();
             rxSinceMs = NowMs();
-            Log("ptt: RX (keyed %.1f s: sent %.1f s audio, link %.0f B/s of %.0f, app peak %.2f)",
-                keyed, txAudio / kRadioTxRate,
-                keyed > 0 ? txAudio / keyed : 0.0, kRadioTxRate, audio_.TxPeak());
+            if (wasTx) {
+                lastTxEndMs_ = NowMs();
+                // Log only an actual TX handoff, never stale values on RX while idle.
+                Log("ptt: RX (keyed %.1f s: sent %.1f s audio, link %.0f B/s of %.0f, app peak %.2f)",
+                    keyed, txAudio / kRadioTxRate,
+                    keyed > 0 ? txAudio / keyed : 0.0, kRadioTxRate, audio_.TxPeak());
+            }
+            txAudio = 0;
             if (endingTx) {
                 Log("radio: TX ended - resetting serial audio immediately");
                 beginRecovery(true);
@@ -586,6 +670,7 @@ void Bridge::WriterLoop()
             if (recovery != Recovery::None && nowMs >= recoveryDeadlineMs) {
                 switch (recovery) {
                 case Recovery::DisableAudio:
+                    lastUaSentMs_ = NowMs();
                     SendToRadio("UA0;");
                     recovery = Recovery::EnableAudio;
                     recoveryDeadlineMs = NowMs() + 200;
@@ -596,10 +681,11 @@ void Bridge::WriterLoop()
                     recoveryDeadlineMs = NowMs() + 50;
                     break;
                 case Recovery::ReassertRx:
-                    recoveryAudioSinceMs = NowMs();
+                    recoveryAudioSinceMs_.store(NowMs(), std::memory_order_relaxed);
                     SendToRadio("RX;");
                     recovery = Recovery::WaitAudio;
-                    recoveryDeadlineMs = NowMs() + 500;
+                    recoveryDeadlineMs = NowMs()
+                        + (recoveryRetry ? kRetryRecoveryWaitMs : kFirstRecoveryWaitMs);
                     break;
                 case Recovery::WaitAudio:
                 case Recovery::None:
@@ -607,7 +693,7 @@ void Bridge::WriterLoop()
                 }
             }
             if (recovery == Recovery::WaitAudio) {
-                const bool resumed = lastAudioMs_ >= recoveryAudioSinceMs;
+                const bool resumed = lastAudioMs_ >= recoveryAudioSinceMs_.load();
                 if (resumed || NowMs() >= recoveryDeadlineMs) {
                     Log(resumed ? "radio: receive audio recovered"
                                 : "radio: serial audio reset did not restore samples");
@@ -617,9 +703,13 @@ void Bridge::WriterLoop()
                     if (retry) {
                         // Keep hiding UA replies: the retry follows without a gap.
                         Log("radio: retrying serial audio reset");
-                        beginRecovery(false);
+                        beginRecovery(false, true);
                     } else {
                         recoveringAudio_ = false;
+                        if (!resumed) {
+                            // Keep UA replies hidden until RX audio resumes.
+                            recoveryFailedAtMs_.store(NowMs(), std::memory_order_relaxed);
+                        }
                     }
                 }
             }
@@ -673,6 +763,8 @@ void Bridge::WriterLoop()
     txWanted_ = false;
     txActive_ = false;
     recoveringAudio_ = false;
+    awaitRxResume_ = false;
+    recoveryFailedAtMs_ = 0;
 }
 
 } // namespace trusdx

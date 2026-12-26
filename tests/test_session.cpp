@@ -172,7 +172,7 @@ int main()
             WriteAll(client, toggles.data(), toggles.size());
             // Unkey deliberately sleeps for 60 + 10 ms. Shared CI runners can
             // oversleep these timers, so allow scheduling headroom while still
-            // requiring cached replies before the 500 ms recovery sample wait.
+            // requiring cached replies before the 800 ms recovery sample wait.
             Expect(master, ";RX;", 400);
             Expect(client, info + "FA00014074000;MD2;", 150);
             // These replies must arrive during the reset, not after its delays.
@@ -196,8 +196,9 @@ int main()
             Expect(client, info, 150); // RX flag, even during the wait for samples.
             ExpectQuiet(client);
 
-            // A failed end-of-TX reset is retried at once, unkeying first.
-            Expect(master, "RX;", 800);
+            // A failed end-of-TX reset is retried at once, unkeying first,
+            // after its 800 ms sample wait.
+            Expect(master, "RX;", 1400);
             WriteAll(master, "?;", 2);
             Expect(master, "UA0;", 150);
             WriteAll(master, "UA0;", 4);
@@ -218,7 +219,7 @@ int main()
             Expect(master, "UA2;", 350);
             WriteAll(master, "UA2;", 4);
             Expect(master, "RX;", 150);
-            Expect(master, "RX;", 800); // Withheld samples: the retry starts.
+            Expect(master, "RX;", 1400); // Withheld samples: the retry starts.
             WriteAll(master, "?;", 2);
             Expect(master, "UA0;", 150);
             WriteAll(master, "UA0;", 4);
@@ -292,7 +293,12 @@ int main()
             Expect(master, ";RX;", 400);
             Expect(master, "UA0;", 150);
             WriteAll(master, ";UA0;", 5);
-            Expect(master, "UA2;", 350);
+            // Fake It's restore FA setter arrives during recovery: it must update
+            // the cache and reach the radio now, not wait behind the reset.
+            WriteAll(client, "FA00014074000;FA;", 17);
+            Expect(master, "FA00014074000;", 150);
+            Expect(client, "FA00014074000;", 150);
+            Expect(master, "UA2;", 400);
             WriteAll(master, "UA2;", 4);
             Expect(master, "RX;", 150);
             WriteAll(master, "US\x80\x81", 4);

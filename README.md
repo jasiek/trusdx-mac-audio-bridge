@@ -191,15 +191,17 @@ commands enter an ordered writer queue when the physical port is open.
 | TX | RX command | End TX using the handoff below, then start serial-audio recovery. |
 | TX | Other queries or setters | Return `?;`; do not send them into the audio stream or defer them until RX. |
 | Serial-audio recovery | `FA;`, `MD;`, `IF;` at the queue head | Reply from the cache, with `IF` reporting RX. |
+| Serial-audio recovery | `FA`/`MD` setter at the queue head | Update the cache and forward immediately; the radio is already unkeyed. |
 | Serial-audio recovery | `RX;` at the queue head | Absorb the redundant request. |
 | Serial-audio recovery | Other queued commands | Wait until recovery finishes. Later commands remain behind them. |
 
 Normal RX replies refresh the cache. A well-formed `FA` or `MD` setter forwarded
 in RX also updates it, because the radio applies these without replying; this
 keeps TX replies correct when a client shifts frequency just before keying (for
-example WSJT-X "Fake It" split). Front-panel changes during TX may remain
-stale until a later RX readback. The displayed frequency also comes from this
-cache; the bridge does not continuously poll it on its own.
+example WSJT-X "Fake It" split). A restore setter arriving during recovery
+updates the cache and is forwarded immediately. Front-panel changes during TX
+may remain stale until a later RX readback. The displayed frequency also comes
+from this cache; the bridge does not continuously poll it on its own.
 
 Keeping routine CAT queries off the serial link during TX prevents the audio
 interruptions measured when forwarding those queries. The experimental `O;`
@@ -224,19 +226,22 @@ timeout, immediately schedules this serial-audio reset:
 1. Wait 50 ms after unkey, then send `UA0;`.
 2. Wait 200 ms, then send the configured `UA1;` or `UA2;`.
 3. Wait 50 ms, then send `RX;`.
-4. Wait up to another 500 ms for new sample bytes.
+4. Wait up to another 800 ms for new sample bytes (the measured radio backlog
+   after a long transmission is about 0.8 s).
 
 The writer advances recovery deadlines without sleeping through the entire
-reset. Cached status queries at the queue head can be answered during recovery,
-but a preceding setter, TX or other deferred command blocks later queries until
-recovery finishes. Replies with a `UA` prefix and `?;` errors are hidden from the
-client during recovery. Repeated `RX;` while already receiving does not itself
-trigger a reset.
+reset. Cached queries and `FA`/`MD` setters at the queue head are handled during
+recovery; a preceding TX or other deferred command still blocks later queries.
+`UA` replies and `?;` errors stay hidden through recovery, failed resets, RX
+resume plus a one-second grace period, and are never forwarded unsolicited. Late
+resume after a failed reset is logged. Repeated `RX;` while already receiving
+does not itself trigger a reset.
 
 If this end-of-TX reset gets no samples, the bridge immediately retries once,
-sending `RX;` before the same sequence and keeping replies hidden throughout.
-If the retry also fails, recovery is left to the watchdog below. Watchdog and
-speaker-change resets are not retried immediately.
+sending `RX;` before the same sequence, waiting up to 1000 ms for samples and
+keeping replies hidden throughout. If the retry also fails, recovery is left to
+the watchdog below. Watchdog and speaker-change resets are not retried
+immediately.
 
 If RX has previously produced samples and then stalls, the watchdog starts a
 reset after more than two seconds without samples and one second in RX, and at
@@ -289,6 +294,8 @@ and the diagnosis are recorded in
   not establish sustained native WSJT-X GUI reliability or PSKReporter spotting.
   They do not establish compatibility with other firmware versions or validate
   full JS8Call/fldigi workflows.
+- AGC is not set automatically: 2.00x accepts `AG0;` while nG uses `AG0nn;` for
+  volume and `GTn;` for gain, and no CAT firmware-detection query is documented.
 - An intermittent Core Audio startup delay/hang remains unresolved. Tests saw
   stalls in `AudioDeviceStart`/`AudioDeviceCreateIOProcID`, including OSStatus
   `268435460`; one successful launch took about 44 seconds to connect. The

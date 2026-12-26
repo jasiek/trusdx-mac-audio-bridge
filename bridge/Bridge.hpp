@@ -117,6 +117,14 @@ private:
     std::atomic<int64_t> lastUaSentMs_{0};
     std::atomic<int64_t> initDoneMs_{0};
     std::atomic<bool> recoveringAudio_{false}; // hide internal reset acknowledgements/errors
+    std::atomic<bool> awaitRxResume_{false}; // suppress late UA replies until RX audio resumes
+    std::atomic<int64_t> recoveryAudioSinceMs_{0}; // reset RX; time; first resumed sample
+    std::atomic<int64_t> recoveryStartedMs_{0};   // start of the last serial-audio reset
+    std::atomic<int64_t> uaSuppressUntilMs_{0};   // grace period after RX audio resumes
+    std::atomic<int64_t> lastClientUaMs_{0};      // last client-forwarded UA command
+    std::atomic<int64_t> lastClientForwardMs_{0}; // last forwarded client command (any)
+    std::atomic<int64_t> lastTxEndMs_{0};         // TX end, for late-recovery logging
+    std::atomic<int64_t> recoveryFailedAtMs_{0};  // last reset gave up without samples
     std::atomic<bool> audioModeChanged_{false}; // speaker toggled; next reset applies it
 
     std::atomic<uint64_t> rxBytes_{0};
